@@ -1,10 +1,11 @@
 import { AppState, PermissionsAndroid, Platform } from 'react-native'
 import NativeOpenAILiveToolkit from './NativeOpenAILiveToolkit'
-import { androidModule } from './androidModule'
+import { androidModule, type AndroidAudioRoute } from './androidModule'
 import { cachePath, log, setLogListener, shareLogs, startLogFile } from './logs'
 import {
   backgroundTimeout,
   isNetworkAvailable,
+  onAndroidBluetoothChanged,
   onAudioFocusChanged,
   onNetworkChanged,
   synthesizeSpeech,
@@ -155,10 +156,11 @@ export interface OpenAILiveToolkitInitializeOptions {
    */
   offlineNotice?: boolean | OfflineNotice
   /**
-   * iOS, with a Bluetooth headset, car or speaker connected: which microphone the model hears.
+   * With a Bluetooth headset, car or speaker connected: which microphone the model hears.
    * `'phone'` (default) plays over Bluetooth in high quality (A2DP); `'bluetooth'` uses the
    * device's microphone, with call-quality audio (HFP), and leaves a device without a microphone
-   * unused. See {@link OpenAILiveToolkit.setMicrophone}. Android always uses the device's.
+   * unused. See {@link OpenAILiveToolkit.setMicrophone}. Android LE Audio headsets use their own
+   * microphone either way.
    */
   microphone?: Microphone
 }
@@ -568,10 +570,17 @@ function buildLiveEngine(
     configuration: {
       microphoneEnabled: true,
       // Platform echo cancellation: the model listens while it speaks. On Android the
-      // voice-communication input and output pair with the communication mode set on
-      // start; the output usage also puts playback on the in-call volume the keys control.
+      // voice-communication input pairs with the route the session takes, which sets the output
+      // usage and input device before each start (see setAndroidRoute). Low latency keeps the
+      // output buffer short: by default the SDK makes it ~1.2 s over Bluetooth A2DP, which starves
+      // the input and lets the echo through. The engine reads it only when it starts, so both
+      // routes use it.
       ...(Platform.OS === 'android'
-        ? { inputPreset: 'VOICE_COMMUNICATION', outputUsage: 'USAGE_VOICE_COMMUNICATION' }
+        ? {
+            inputPreset: 'VOICE_COMMUNICATION',
+            outputUsage: 'USAGE_VOICE_COMMUNICATION',
+            performanceMode: 'AAUDIO_PERFORMANCE_MODE_LOW_LATENCY',
+          }
         : {
             voiceProcessingEnabled: voiceProcessing,
             ...(echoCancelledInput ? { prefersEchoCancelledInput: true } : {}),
@@ -681,6 +690,11 @@ export function createOpenAILiveToolkit() {
   let offlineNotice: OfflineNotice | null = null
   let networkSubscription: OpenAILiveToolkitSubscription | null = null
   let audioFocusSubscription: OpenAILiveToolkitSubscription | null = null
+  // Android: Bluetooth devices connecting or disconnecting, and who's told.
+  let androidBluetoothSubscription: OpenAILiveToolkitSubscription | null = null
+  const androidBluetoothListeners = new Set<(connected: boolean) => void>()
+  // Android: route changes, one at a time.
+  let androidRerouting: Promise<void> = Promise.resolve()
   let networkUp = true
   let cancelOfflineTimer: (() => void) | null = null
   // When the user was told the connection is gone; null while it isn't.
@@ -906,6 +920,7 @@ export function createOpenAILiveToolkit() {
     }
     // Logged, and so labelled on the recordings.
     audioFocusSubscription ??= onAudioFocusChanged((change) => log(`audio focus: ${change}`))
+    watchAndroidBluetooth()
     media.configure(options.media)
     microphone = options.microphone ?? 'phone'
     logConversation = options.logConversation ?? false
@@ -1048,10 +1063,11 @@ export function createOpenAILiveToolkit() {
   }
 
   /**
-   * Android: hold the foreground service and the communication route while the engine runs.
-   * Best-effort: without them the conversation still runs in the foreground, with weaker AEC.
+   * Android: hold the foreground service and the audio route while the engine runs. Resolves to
+   * the route, or null without one. Best-effort: without them the conversation still runs in the
+   * foreground, with weaker AEC.
    */
-  async function startAndroidAudioSession(): Promise<void> {
+  async function startAndroidAudioSession(): Promise<AndroidAudioRoute | null> {
     // Android 13+ hides the service's notification without this. The conversation runs either way.
     if (Number(Platform.Version) >= 33) {
       try {
@@ -1061,10 +1077,80 @@ export function createOpenAILiveToolkit() {
       }
     }
     try {
-      await androidModule()?.startAudioSession(otherAudio.mix)
+      return (await androidModule()?.startAudioSession(otherAudio.mix, microphone)) ?? null
     } catch {
       // Carry on without it.
+      return null
     }
+  }
+
+  /** Android: the engine opens its streams for `route` from the next start or resume. */
+  function setAndroidRoute(
+    c: SwitchboardClient,
+    id: string,
+    route: AndroidAudioRoute | null
+  ): void {
+    if (route) {
+      log(`audio route: ${route.media ? 'media' : 'communication'}, ${route.device}`)
+    }
+    // Without a route, the communication route's settings, which the engine was built with.
+    const mediaRoute = route?.media ?? false
+    c.setValue(id, 'outputUsage', mediaRoute ? 'USAGE_MEDIA' : 'USAGE_VOICE_COMMUNICATION')
+    c.setValue(id, 'inputDevice', mediaRoute ? 'BUILTIN_MIC' : 'DEFAULT')
+  }
+
+  /**
+   * Android: move a running session to the route for {@link microphone} and the devices
+   * connected now, if it changed. Audio stops while it does; the session stays.
+   */
+  function rerouteAndroid(): Promise<void> {
+    androidRerouting = androidRerouting
+      .then(async () => {
+        const module = androidModule()
+        const c = client
+        const id = engineId
+        if (!module || !c || !id || !running || module.isAudioRouteCurrent(microphone)) {
+          return
+        }
+        const suspended = c.callAction(id, 'suspendAudio')
+        if (suspended.error) {
+          log(`audio route unchanged, audio didn't suspend: ${suspended.error.message}`)
+          return
+        }
+        try {
+          const route = await module.setAudioRoute(microphone)
+          if (route) {
+            setAndroidRoute(c, id, route)
+          }
+        } catch (err) {
+          log(`audio route change failed: ${err instanceof Error ? err.message : String(err)}`)
+        }
+        // Stopped meanwhile: the next start opens the streams.
+        if (!running || engineId !== id) {
+          return
+        }
+        const resumed = c.callAction(id, 'resumeAudio')
+        if (resumed.error) {
+          emitError(
+            'ENGINE_START_FAILED',
+            `Audio didn't resume after the route changed: ${resumed.error.message}`,
+            false
+          )
+        }
+      })
+      .catch((err) => log(`audio route change failed: ${String(err)}`))
+    return androidRerouting
+  }
+
+  /** Android: re-route, and tell the listeners, once Bluetooth devices change. */
+  function watchAndroidBluetooth(): void {
+    androidBluetoothSubscription ??= onAndroidBluetoothChanged(androidBluetoothChanged)
+  }
+
+  function androidBluetoothChanged(): void {
+    rerouteAndroid()
+    const connected = isBluetoothConnected()
+    androidBluetoothListeners.forEach((l) => l(connected))
   }
 
   function stopAndroidAudioSession(): void {
@@ -1146,7 +1232,7 @@ export function createOpenAILiveToolkit() {
 
     // Before the streams open, so AEC engages on the loudspeaker.
     if (Platform.OS === 'android') {
-      await startAndroidAudioSession()
+      setAndroidRoute(c, id, await startAndroidAudioSession())
     }
     if (options.continueSessionId && !continueConversation) {
       console.warn('[OpenAILiveToolkit] continueSessionId ignored: it needs continueConversation.')
@@ -1176,6 +1262,10 @@ export function createOpenAILiveToolkit() {
     running = true
     log('engine started')
     syncVoiceLevels()
+    // A device that changed while the engine started.
+    if (Platform.OS === 'android') {
+      rerouteAndroid()
+    }
   }
 
   /**
@@ -1295,16 +1385,16 @@ export function createOpenAILiveToolkit() {
   }
 
   /**
-   * iOS: hear the Bluetooth device's microphone, with call-quality audio, or the phone's, with
-   * high-quality Bluetooth audio; see `microphone`. Applied live: audio restarts briefly. No-op
-   * on Android.
+   * Hear the Bluetooth device's microphone, with call-quality audio, or the phone's, with
+   * high-quality Bluetooth audio; see `microphone`. Applied live: audio restarts briefly.
    */
   function setMicrophone(next: Microphone): void {
-    if (Platform.OS !== 'ios') {
-      return
-    }
     log(`microphone ${next}`)
     microphone = next
+    if (Platform.OS === 'android') {
+      androidBluetoothChanged()
+      return
+    }
     if (engineId) {
       client?.setValue(engineId, 'allowBluetoothA2DP', next === 'phone')
     }
@@ -1327,18 +1417,28 @@ export function createOpenAILiveToolkit() {
   }
 
   /**
-   * iOS: whether a Bluetooth device is connected: one with a microphone, or one audio goes to.
+   * Whether a Bluetooth device is connected: one with a microphone, or one audio goes to.
    * With `microphone: 'bluetooth'` a device without a microphone isn't used, so it isn't reported.
-   * Always false on Android.
    */
   function isBluetoothConnected(): boolean {
+    if (Platform.OS === 'android') {
+      return androidModule()?.isBluetoothConnected(microphone) ?? false
+    }
     return Platform.OS === 'ios' && NativeOpenAILiveToolkit.isBluetoothConnected()
   }
 
-  /** iOS: called with {@link isBluetoothConnected} whenever the audio route changes. */
+  /**
+   * Called with {@link isBluetoothConnected} whenever the audio route changes: on Android, once a
+   * Bluetooth device connects or disconnects, or the microphone changes.
+   */
   function addBluetoothListener(
     listener: (connected: boolean) => void
   ): OpenAILiveToolkitSubscription {
+    if (Platform.OS === 'android') {
+      watchAndroidBluetooth()
+      androidBluetoothListeners.add(listener)
+      return { remove: () => androidBluetoothListeners.delete(listener) }
+    }
     if (Platform.OS !== 'ios') {
       return { remove: () => {} }
     }

@@ -53,16 +53,16 @@ const ACTIVITY_TAIL_MS = 1000
 // A delegation that hasn't led to speech by now counts as done.
 const THINKING_TIMEOUT_MS = 15_000
 
-/** iOS Bluetooth controls. */
+/** Bluetooth controls. */
 export interface BluetoothAudio {
   /**
    * Whether a Bluetooth headset, car or speaker is connected. With `microphone: 'bluetooth'` a
-   * device without a microphone isn't used, so it isn't reported. Always false on Android.
+   * device without a microphone isn't used, so it isn't reported.
    */
   connected: boolean
   /** The microphone the model hears while one is: the device's, or the phone's. */
   microphone: Microphone
-  /** Choose the microphone. Applied live. No-op on Android. */
+  /** Choose the microphone. Applied live. */
   setMicrophone: (microphone: Microphone) => void
 }
 
@@ -141,7 +141,7 @@ export interface OpenAILiveToolkitContextValue {
   setVoice: (voice: OpenAIVoice) => void
   /** The GPT-Live model id. Set once via the provider's `model` prop. */
   model: string
-  /** iOS Bluetooth controls: offer the microphone choice while `connected`. */
+  /** Bluetooth controls: offer the microphone choice while `connected`. */
   bluetooth: BluetoothAudio
   /** Whether the model is prevented from hearing the microphone. */
   muted: boolean
@@ -289,9 +289,10 @@ export interface OpenAILiveToolkitProviderProps {
    */
   offlineNotice?: boolean | OfflineNotice
   /**
-   * iOS, with a Bluetooth device connected: `'phone'` (default) plays over Bluetooth in high
-   * quality with the phone's microphone; `'bluetooth'` uses the device's microphone, with
-   * call-quality audio. Also settable via the hook.
+   * With a Bluetooth device connected: `'phone'` (default) plays over Bluetooth in high quality
+   * with the phone's microphone; `'bluetooth'` uses the device's microphone, with call-quality
+   * audio. Android LE Audio headsets use their own microphone either way. Also settable via the
+   * hook.
    */
   microphone?: Microphone
   /** Called for every failure, including non-fatal ones that never reach `error`. */
@@ -582,9 +583,6 @@ export function OpenAILiveToolkitProvider(props: OpenAILiveToolkitProviderProps)
   const setVoiceVolume = useCallback((next: number) => toolkitRef.current?.setVoiceVolume(next), [])
 
   const setMicrophone = useCallback((next: Microphone) => {
-    if (Platform.OS !== 'ios') {
-      return
-    }
     setMicrophoneState(next)
     toolkitRef.current?.setMicrophone(next)
   }, [])
