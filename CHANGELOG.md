@@ -7,6 +7,11 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Added
 
 - The log lists the tools the model has when the engine is created and whenever they change.
+- Android: `microphone` and the hook's `bluetooth`, as on iOS. With a Bluetooth device connected, the voice plays in high quality (A2DP) and the model hears the phone's microphone by default; `'bluetooth'` uses the device's microphone in call quality (HFP).
+
+### Changed
+
+- Android: the audio route follows Bluetooth devices connecting and disconnecting during a conversation, instead of staying as it was at start. Audio stops for a moment while it changes. The log has the route.
 
 ## [1.0.0] - 2026-11-24
 

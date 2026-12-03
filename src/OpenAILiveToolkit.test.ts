@@ -7,7 +7,11 @@ import {
   Platform,
   Share,
 } from 'react-native'
-import { AUDIO_FOCUS_CHANGED_EVENT, NETWORK_CHANGED_EVENT } from './androidModule'
+import {
+  AUDIO_FOCUS_CHANGED_EVENT,
+  BLUETOOTH_CHANGED_EVENT,
+  NETWORK_CHANGED_EVENT,
+} from './androidModule'
 import {
   CONTEXT_INSTRUCTIONS,
   createOpenAILiveToolkit,
@@ -36,6 +40,7 @@ import {
   nativeMock,
   running,
   scriptNative,
+  sentCommands,
   setValuesFor,
 } from './test-helpers'
 import { log } from './logs'
@@ -1829,30 +1834,6 @@ describe('bluetooth', () => {
     emitBluetooth(true)
     expect(seen).toEqual([false])
   })
-
-  it('keeps the Bluetooth microphone on Android', async () => {
-    const originalOS = Platform.OS
-    Platform.OS = 'android'
-    NativeModules.OpenAILiveToolkitAndroid = {
-      startAudioSession: jest.fn().mockResolvedValue(undefined),
-      stopAudioSession: jest.fn().mockResolvedValue(undefined),
-    }
-    const permission = jest
-      .spyOn(PermissionsAndroid, 'request')
-      .mockResolvedValue(PermissionsAndroid.RESULTS.GRANTED)
-    try {
-      native.isBluetoothConnected.mockReturnValue(true)
-      const toolkit = await running({ ...CREDS, microphone: 'phone' })
-      expect(engineConfig().configuration.allowBluetoothA2DP).toBeUndefined()
-      toolkit.setMicrophone('phone')
-      expect(a2dpValues()).toEqual([])
-      expect(toolkit.isBluetoothConnected()).toBe(false)
-    } finally {
-      Platform.OS = originalOS
-      delete NativeModules.OpenAILiveToolkitAndroid
-      permission.mockRestore()
-    }
-  })
 })
 
 describe('web search', () => {
@@ -2031,6 +2012,9 @@ describe('requestMicrophonePermission', () => {
   })
 })
 
+const CALL_ROUTE = { media: false, device: 'loudspeaker' }
+const MEDIA_ROUTE = { media: true, device: 'Bluetooth A2DP Speaker' }
+
 describe('Android', () => {
   const originalOS = Platform.OS
   let audioSession: Record<string, jest.Mock>
@@ -2041,8 +2025,12 @@ describe('Android', () => {
     Platform.OS = 'android'
     version = jest.spyOn(Platform, 'Version', 'get').mockReturnValue(34)
     audioSession = {
-      startAudioSession: jest.fn().mockResolvedValue(undefined),
+      startAudioSession: jest.fn().mockResolvedValue(CALL_ROUTE),
       stopAudioSession: jest.fn().mockResolvedValue(undefined),
+      isAudioRouteCurrent: jest.fn(() => true),
+      setAudioRoute: jest.fn().mockResolvedValue(CALL_ROUTE),
+      isBluetoothConnected: jest.fn(() => false),
+      watchBluetooth: jest.fn(),
     }
     NativeModules.OpenAILiveToolkitAndroid = audioSession
     permission = jest
@@ -2058,6 +2046,7 @@ describe('Android', () => {
     // Toolkits from earlier tests would hear the network events.
     DeviceEventEmitter.removeAllListeners(NETWORK_CHANGED_EVENT)
     DeviceEventEmitter.removeAllListeners(AUDIO_FOCUS_CHANGED_EVENT)
+    DeviceEventEmitter.removeAllListeners(BLUETOOTH_CHANGED_EVENT)
   })
 
   it('lowers media while the user speaks only on the loudspeaker', async () => {
@@ -2106,11 +2095,12 @@ describe('Android', () => {
     expect(audioSession.startAudioSession).not.toHaveBeenCalled()
   })
 
-  it('opens the mic and speaker for voice communication', async () => {
+  it('opens the mic and speaker for voice communication, at low latency', async () => {
     await running({ ...CREDS, echoCancelledInput: true })
     const configuration = engineConfig().configuration
     expect(configuration.inputPreset).toBe('VOICE_COMMUNICATION')
     expect(configuration.outputUsage).toBe('USAGE_VOICE_COMMUNICATION')
+    expect(configuration.performanceMode).toBe('AAUDIO_PERFORMANCE_MODE_LOW_LATENCY')
     expect(configuration.voiceProcessingEnabled).toBeUndefined()
     expect(configuration.prefersEchoCancelledInput).toBeUndefined()
   })
@@ -2128,12 +2118,12 @@ describe('Android', () => {
 
   it('takes the audio focus that pauses other apps', async () => {
     await running()
-    expect(audioSession.startAudioSession).toHaveBeenCalledWith(false)
+    expect(audioSession.startAudioSession).toHaveBeenCalledWith(false, 'phone')
   })
 
   it('with mixWithOthers, takes the audio focus that lets other apps play on', async () => {
     await running({ ...CREDS, mixWithOthers: true })
-    expect(audioSession.startAudioSession).toHaveBeenCalledWith(true)
+    expect(audioSession.startAudioSession).toHaveBeenCalledWith(true, 'phone')
   })
 
   it('logs audio focus changes', async () => {
@@ -2165,6 +2155,174 @@ describe('Android', () => {
     expect(() => toolkit.stop()).toThrow(OpenAILiveError)
     expect(audioSession.stopAudioSession).not.toHaveBeenCalled()
   })
+  describe('audio route', () => {
+    // What the engine was told about its streams, in order.
+    function routeCommands(): string[] {
+      return sentCommands()
+        .filter(
+          (c) =>
+            (c.method === 'setValue' && ['outputUsage', 'inputDevice'].includes(c.params.key)) ||
+            (c.method === 'callAction' &&
+              ['start', 'suspendAudio', 'resumeAudio'].includes(c.params.actionName))
+        )
+        .map((c) =>
+          c.method === 'setValue' ? `${c.params.key} ${c.params.value}` : c.params.actionName
+        )
+    }
+
+    it('plays media over A2DP with the phone microphone', async () => {
+      audioSession.startAudioSession.mockResolvedValue(MEDIA_ROUTE)
+      await running({ ...CREDS, logFile: true })
+      expect(routeCommands()).toEqual([
+        'outputUsage USAGE_MEDIA',
+        'inputDevice BUILTIN_MIC',
+        'start',
+      ])
+      expect(logged()).toContain('audio route: media, Bluetooth A2DP Speaker')
+    })
+
+    it('takes the communication route otherwise', async () => {
+      await running()
+      expect(routeCommands()).toEqual([
+        'outputUsage USAGE_VOICE_COMMUNICATION',
+        'inputDevice DEFAULT',
+        'start',
+      ])
+    })
+
+    it('opens the streams for the communication route when the audio session fails', async () => {
+      // Media from the last start, which the engine keeps.
+      audioSession.startAudioSession.mockResolvedValueOnce(MEDIA_ROUTE)
+      const toolkit = await running()
+      toolkit.stop()
+      audioSession.startAudioSession.mockRejectedValue(new Error('no route'))
+      await toolkit.start()
+      expect(routeCommands().slice(-3)).toEqual([
+        'outputUsage USAGE_VOICE_COMMUNICATION',
+        'inputDevice DEFAULT',
+        'start',
+      ])
+    })
+
+    it('picks the route for the chosen microphone', async () => {
+      await running({ ...CREDS, microphone: 'bluetooth' })
+      expect(audioSession.startAudioSession).toHaveBeenCalledWith(false, 'bluetooth')
+    })
+
+    it('switches the microphone live: audio stops while the route changes', async () => {
+      const toolkit = await running({ ...CREDS, microphone: 'bluetooth' })
+      audioSession.isAudioRouteCurrent.mockReturnValue(false)
+      audioSession.setAudioRoute.mockResolvedValue(MEDIA_ROUTE)
+      toolkit.setMicrophone('phone')
+      await flush()
+      expect(audioSession.isAudioRouteCurrent).toHaveBeenLastCalledWith('phone')
+      expect(audioSession.setAudioRoute).toHaveBeenCalledWith('phone')
+      expect(routeCommands().slice(3)).toEqual([
+        'suspendAudio',
+        'outputUsage USAGE_MEDIA',
+        'inputDevice BUILTIN_MIC',
+        'resumeAudio',
+      ])
+    })
+
+    it('keeps audio playing when the route holds', async () => {
+      const toolkit = await running({ ...CREDS, microphone: 'bluetooth' })
+      toolkit.setMicrophone('phone')
+      await flush()
+      expect(commandsFor('suspendAudio')).toHaveLength(0)
+      expect(audioSession.setAudioRoute).not.toHaveBeenCalled()
+    })
+
+    it('takes the next microphone at start while stopped', async () => {
+      const toolkit = initialized()
+      audioSession.isAudioRouteCurrent.mockReturnValue(false)
+      toolkit.setMicrophone('bluetooth')
+      await flush()
+      expect(commandsFor('suspendAudio')).toHaveLength(0)
+      await toolkit.start()
+      expect(audioSession.startAudioSession).toHaveBeenCalledWith(false, 'bluetooth')
+    })
+
+    it('re-routes when a Bluetooth device connects or disconnects', async () => {
+      await running()
+      expect(audioSession.watchBluetooth).toHaveBeenCalled()
+      audioSession.isAudioRouteCurrent.mockReturnValue(false)
+      audioSession.setAudioRoute.mockResolvedValue(MEDIA_ROUTE)
+      DeviceEventEmitter.emit(BLUETOOTH_CHANGED_EVENT)
+      await flush()
+      expect(commandsFor('suspendAudio')).toHaveLength(1)
+      expect(commandsFor('resumeAudio')).toHaveLength(1)
+    })
+
+    it('changes the route one change at a time', async () => {
+      await running()
+      audioSession.isAudioRouteCurrent.mockReturnValue(false)
+      const routes: ((route: unknown) => void)[] = []
+      audioSession.setAudioRoute.mockImplementation(
+        () => new Promise((resolve) => routes.push(resolve))
+      )
+      DeviceEventEmitter.emit(BLUETOOTH_CHANGED_EVENT)
+      DeviceEventEmitter.emit(BLUETOOTH_CHANGED_EVENT)
+      await flush()
+      expect(routes).toHaveLength(1)
+      expect(commandsFor('suspendAudio')).toHaveLength(1)
+      routes[0](MEDIA_ROUTE)
+      await flush()
+      expect(routes).toHaveLength(2)
+      expect(routeCommands().slice(3)).toEqual([
+        'suspendAudio',
+        'outputUsage USAGE_MEDIA',
+        'inputDevice BUILTIN_MIC',
+        'resumeAudio',
+        'suspendAudio',
+      ])
+    })
+
+    it("doesn't resume audio when the engine stopped during a route change", async () => {
+      const toolkit = await running()
+      audioSession.isAudioRouteCurrent.mockReturnValue(false)
+      let routed: (route: unknown) => void = () => {}
+      audioSession.setAudioRoute.mockImplementation(
+        () => new Promise((resolve) => (routed = resolve))
+      )
+      DeviceEventEmitter.emit(BLUETOOTH_CHANGED_EVENT)
+      await flush()
+      toolkit.stop()
+      routed(null)
+      await flush()
+      expect(commandsFor('resumeAudio')).toHaveLength(0)
+    })
+
+    it("reports audio that doesn't resume on the new route", async () => {
+      const toolkit = await running()
+      const errors: OpenAILiveError[] = []
+      toolkit.addErrorListener((e) => errors.push(e))
+      scriptNative((req) =>
+        req.params?.actionName === 'resumeAudio'
+          ? makeRpcResponse(undefined, { code: -1, message: 'no device' })
+          : makeRpcResponse(null)
+      )
+      audioSession.isAudioRouteCurrent.mockReturnValue(false)
+      DeviceEventEmitter.emit(BLUETOOTH_CHANGED_EVENT)
+      await flush()
+      expect(errors).toMatchObject([{ code: 'ENGINE_START_FAILED', fatal: false }])
+    })
+
+    it('reports Bluetooth for the chosen microphone, and its changes', async () => {
+      const toolkit = initialized()
+      audioSession.isBluetoothConnected.mockImplementation((mic: string) => mic === 'phone')
+      expect(toolkit.isBluetoothConnected()).toBe(true)
+      const seen: boolean[] = []
+      const sub = toolkit.addBluetoothListener((connected) => seen.push(connected))
+      toolkit.setMicrophone('bluetooth')
+      audioSession.isBluetoothConnected.mockReturnValue(true)
+      DeviceEventEmitter.emit(BLUETOOTH_CHANGED_EVENT)
+      sub.remove()
+      DeviceEventEmitter.emit(BLUETOOTH_CHANGED_EVENT)
+      expect(seen).toEqual([false, true])
+    })
+  })
+
   describe('native timers', () => {
     // Pending ones by id; the native module resolves a cancelled timer with false.
     let timers: Map<number, { ms: number; resolve: (fired: boolean) => void }>
