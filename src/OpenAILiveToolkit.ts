@@ -571,15 +571,11 @@ function buildLiveEngine(
       microphoneEnabled: true,
       // Platform echo cancellation: the model listens while it speaks. On Android the
       // voice-communication input pairs with the route the session takes, which sets the output
-      // usage and input device before each start (see setAndroidRoute). Low latency keeps the
-      // output buffer short: by default the SDK makes it ~1.2 s over Bluetooth A2DP, which starves
-      // the input and lets the echo through. The engine reads it only when it starts, so both
-      // routes use it.
+      // usage and input device before each start (see setAndroidRoute).
       ...(Platform.OS === 'android'
         ? {
             inputPreset: 'VOICE_COMMUNICATION',
             outputUsage: 'USAGE_VOICE_COMMUNICATION',
-            performanceMode: 'AAUDIO_PERFORMANCE_MODE_LOW_LATENCY',
           }
         : {
             voiceProcessingEnabled: voiceProcessing,

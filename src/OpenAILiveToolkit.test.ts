@@ -2095,12 +2095,11 @@ describe('Android', () => {
     expect(audioSession.startAudioSession).not.toHaveBeenCalled()
   })
 
-  it('opens the mic and speaker for voice communication, at low latency', async () => {
+  it('opens the mic and speaker for voice communication', async () => {
     await running({ ...CREDS, echoCancelledInput: true })
     const configuration = engineConfig().configuration
     expect(configuration.inputPreset).toBe('VOICE_COMMUNICATION')
     expect(configuration.outputUsage).toBe('USAGE_VOICE_COMMUNICATION')
-    expect(configuration.performanceMode).toBe('AAUDIO_PERFORMANCE_MODE_LOW_LATENCY')
     expect(configuration.voiceProcessingEnabled).toBeUndefined()
     expect(configuration.prefersEchoCancelledInput).toBeUndefined()
   })
