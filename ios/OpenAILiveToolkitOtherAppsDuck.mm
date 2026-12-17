@@ -19,16 +19,15 @@ void OtherAppsDuck::setResumable(bool resumable) {
 
 void OtherAppsDuck::update() {
   bool duck = wanted && !system.isVoiceProcessingRoute();
-  if (duck == ducked) {
-    return;
-  }
   // Lowering waits for something the app plays again: an app that starts while others are lowered
   // would stay lowered after, since raising them would pause it. Checked again on setResumable.
-  if (duck && !resumable) {
+  if (duck == ducked || (duck && !resumable)) {
+    takeBackRefused();
     return;
   }
   // The change would pause that app, and the app doesn't play it again.
   if (!resumable && system.otherAppPlays()) {
+    takeBackRefused();
     if (!waitLogged) {
       system.log("Another app plays, raising other apps once it stops");
       waitLogged = true;
@@ -37,7 +36,8 @@ void OtherAppsDuck::update() {
     return;
   }
   waitLogged = false;
-  if (!system.setDuckOthers(duck)) {
+  refused = !system.setDuckOthers(duck);
+  if (refused) {
     // From the background iOS can refuse it, and nothing may come along to update.
     if (!checkWaiting && retries < MAX_RETRIES) {
       retries++;
@@ -48,6 +48,12 @@ void OtherAppsDuck::update() {
   ducked = duck;
   retries = 0;
   system.changed(duck);
+}
+
+void OtherAppsDuck::takeBackRefused() {
+  if (refused) {
+    refused = !system.setDuckOthers(ducked);
+  }
 }
 
 void OtherAppsDuck::checkLater() {
