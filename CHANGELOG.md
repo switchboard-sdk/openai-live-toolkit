@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-18
+
 ### Added
 
 - The log lists the tools the model has when the engine is created and whenever they change.
