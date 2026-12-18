@@ -187,10 +187,62 @@ static NSString *Changes(const std::vector<bool> &changes) {
   XCTAssertEqual(_system.changes.size(), (size_t)(1 + 2 + OtherAppsDuck::MAX_RETRIES));
 
   _system.refuses = false;
+  XCTAssertEqualObjects(Changes(_system.reported), @"duck");
   _duck->update();
   XCTAssertFalse(_system.changes.back());
+  XCTAssertEqualObjects(Changes(_system.reported), @"duck, unduck");
   _duck->update();
   XCTAssertEqual(_system.changes.size(), (size_t)(1 + 3 + OtherAppsDuck::MAX_RETRIES));
+}
+
+- (void)testTakesBackARefusedRaiseThatIsNoLongerWanted {
+  [self duck];
+  _system.refuses = true;
+  _duck->setWanted(false);
+  XCTAssertEqualObjects(Changes(_system.changes), @"duck, unduck");
+
+  // e.g. the session opened again in the background: they're still lowered, so nothing is reported.
+  _system.refuses = false;
+  _duck->setWanted(true);
+  XCTAssertEqualObjects(Changes(_system.changes), @"duck, unduck, duck");
+  XCTAssertEqualObjects(Changes(_system.reported), @"duck");
+
+  _system.runLater();
+  _duck->update();
+  XCTAssertEqualObjects(Changes(_system.changes), @"duck, unduck, duck");
+}
+
+- (void)testTakesBackARefusedLoweringOnceTheAppDoesNotPlayItAgain {
+  _system.refuses = true;
+  _duck->setResumable(true);
+  _duck->setWanted(true);
+  XCTAssertEqualObjects(Changes(_system.changes), @"duck");
+
+  _system.refuses = false;
+  _duck->setResumable(false);
+  XCTAssertEqualObjects(Changes(_system.changes), @"duck, unduck");
+  XCTAssertEqualObjects(Changes(_system.reported), @"");
+
+  _duck->setResumable(true);
+  XCTAssertEqualObjects(Changes(_system.changes), @"duck, unduck, duck");
+  XCTAssertEqualObjects(Changes(_system.reported), @"duck");
+}
+
+- (void)testTakesBackARefusedRaiseWhileAnotherAppPlays {
+  [self duck];
+  _system.refuses = true;
+  _duck->setWanted(false);
+
+  // e.g. Spotify took over: raising others once the app is active would pause it.
+  _system.refuses = false;
+  _system.otherAppPlays = true;
+  _duck->setResumable(false);
+  XCTAssertEqualObjects(Changes(_system.changes), @"duck, unduck, duck");
+
+  _system.otherAppPlays = false;
+  XCTAssertEqual(_system.runLater(), (size_t)1);
+  XCTAssertEqualObjects(Changes(_system.changes), @"duck, unduck, duck, unduck");
+  XCTAssertEqualObjects(Changes(_system.reported), @"duck, unduck");
 }
 
 - (void)testStopsRetryingOnceTheChangeGoesThrough {

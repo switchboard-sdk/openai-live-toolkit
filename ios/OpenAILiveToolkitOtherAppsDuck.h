@@ -41,6 +41,9 @@ public:
 
 private:
   void checkLater();
+  // The session makes a refused change once the app is active. One that isn't wanted by then would
+  // pause what plays, with nothing to play it again.
+  void takeBackRefused();
 
   System system;
   // Duck queue only: whether the toolkit wants other apps lowered, whether they are, and whether
@@ -48,6 +51,8 @@ private:
   bool wanted = false;
   bool ducked = false;
   bool resumable = false;
+  // Duck queue only: whether the session refused the last change.
+  bool refused = false;
   // Duck queue only: retries of a refused change, whether a check waits, and whether waiting for
   // another app was logged.
   int retries = 0;

@@ -16,6 +16,10 @@ All notable changes to this project are documented here. The format follows [Kee
 - The toolkit uses the Switchboard SDK 3.4.0.
 - Android: the audio route follows Bluetooth devices connecting and disconnecting during a conversation, instead of staying as it was at start. Audio stops for a moment while it changes. The log has the route.
 
+### Fixed
+
+- `duckOtherApps` (iOS): a change that couldn't be made in the background no longer goes through once the app is opened if it isn't wanted by then, which paused the Music app. With a Switchboard SDK later than 3.4.0, the Music app plays again after one that is still wanted, and can be started in the background without cutting the conversation off.
+
 ## [1.0.0] - 2026-11-24
 
 ### Added
