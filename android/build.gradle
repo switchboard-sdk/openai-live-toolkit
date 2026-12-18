@@ -16,7 +16,7 @@ def safeExtGet(prop, fallback) {
 
 // From the Synervoz Maven repository, which the app's repositories need too.
 // An app can pick another version with `switchboardVersion` in its root ext.
-def switchboardVersion = safeExtGet("switchboardVersion", "3.3.0")
+def switchboardVersion = safeExtGet("switchboardVersion", "3.4.0")
 
 react {
     // Codegen reads the TurboModule spec from the package's TS sources and

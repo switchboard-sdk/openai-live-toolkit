@@ -6,7 +6,7 @@
 # Fetches the public Switchboard SDK builds. The downloaded binaries are
 # git-ignored and re-fetched on a clean checkout.
 #
-# SWITCHBOARD_BUILD picks the build as <channel>/<version>: "release/3.3.0"
+# SWITCHBOARD_BUILD picks the build as <channel>/<version>: "release/3.4.0"
 # (default) or "develop/<version>".
 #
 # SWITCHBOARD_LOCAL_BUILD=<switchboard-sdk checkout>/out copies the packages
@@ -17,7 +17,7 @@
 #   ios/Frameworks/<Package>/ios/<Package>.xcframework (binary)
 set -euo pipefail
 
-SWITCHBOARD_BUILD="${SWITCHBOARD_BUILD:-release/3.3.0}"
+SWITCHBOARD_BUILD="${SWITCHBOARD_BUILD:-release/3.4.0}"
 PUBLIC_URL="https://switchboard-sdk-public.s3.amazonaws.com/builds"
 
 PACKAGES=(SwitchboardSDK SwitchboardOnnx SwitchboardSileroVAD SwitchboardOpenAI)
@@ -28,7 +28,7 @@ FRAMEWORKS_DIR="${SCRIPT_DIR}/../ios/Frameworks"
 case "${SWITCHBOARD_BUILD}" in
   */*) ;;
   *)
-    echo "error: SWITCHBOARD_BUILD is <channel>/<version>, such as develop/3.3.0 or release/3.3.0." >&2
+    echo "error: SWITCHBOARD_BUILD is <channel>/<version>, such as develop/3.4.0 or release/3.4.0." >&2
     exit 1
     ;;
 esac
