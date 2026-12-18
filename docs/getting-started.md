@@ -11,7 +11,7 @@ On Android, Gradle gets the libraries from the Synervoz Maven repository instead
 
 `pod install` runs `scripts/download-ios-frameworks.sh`, which downloads `SwitchboardSDK`, `SwitchboardOpenAI`, and `SwitchboardSileroVAD` with `SwitchboardOnnx` (for idle mode) from the public Switchboard SDK builds into `ios/Frameworks/`.
 
-By default it fetches the Switchboard SDK 3.3.0 release, `release/3.3.0`. To use another build, set `SWITCHBOARD_BUILD` (`develop/<version>` or `release/<version>`) before installing:
+By default it fetches the Switchboard SDK 3.4.0 release, `release/3.4.0`. To use another build, set `SWITCHBOARD_BUILD` (`develop/<version>` or `release/<version>`) before installing:
 
 ```sh
 SWITCHBOARD_BUILD=develop/<version> bundle exec pod install
@@ -31,7 +31,7 @@ Downloads are skipped when the requested build is already present, so a newer `d
 
 ## Android setup
 
-The C++ TurboModule is compiled in the app's native build and links the Switchboard SDK through Prefab. The toolkit depends on the SDK and its OpenAI extension, and on Silero VAD with Onnx (for idle mode), version 3.3.0, from the Synervoz Maven repository. Set `switchboardVersion` in the root `ext` block, next to the NDK below, to use another version.
+The C++ TurboModule is compiled in the app's native build and links the Switchboard SDK through Prefab. The toolkit depends on the SDK and its OpenAI extension, and on Silero VAD with Onnx (for idle mode), version 3.4.0, from the Synervoz Maven repository. Set `switchboardVersion` in the root `ext` block, next to the NDK below, to use another version.
 
 The app needs four changes:
 
@@ -71,8 +71,8 @@ The app needs four changes:
 
 - **Permissions.** `RECORD_AUDIO`, `INTERNET`, `MODIFY_AUDIO_SETTINGS`, `POST_NOTIFICATIONS` and the microphone foreground service merge in from its manifest. `start()` asks for the microphone and, on Android 13+, for notifications. Without the latter the conversation still runs, but the foreground service's notification stays hidden.
 - **Background.** While the engine runs, a microphone foreground service with an ongoing notification keeps the conversation going with the screen locked or another app in front. Swiping the app away stops it. The session keeps billing meanwhile, so stop the engine when the conversation ends.
-- **Echo cancellation.** The mic and speaker open for voice communication and the audio mode switches to communication, routed to a connected headset, else the loudspeaker. Playback follows the in-call volume, which the volume keys control during a conversation. The canceller is the device's, so how well it works varies by phone.
-- **Bluetooth** always uses the headset's microphone and call-quality audio (HFP); `microphone` is iOS only.
+- **Echo cancellation.** The mic opens for voice communication. Unless the voice plays over Bluetooth A2DP (below), the audio mode switches to communication, routed to a connected headset, else the loudspeaker, and playback follows the in-call volume, which the volume keys control during a conversation. The canceller is the device's, so how well it works varies by phone.
+- **Bluetooth** works as on iOS: by default the voice plays in high quality (A2DP) and the model hears the phone's microphone, with the phone's echo canceller on it; `microphone: 'bluetooth'` uses the device's microphone with call-quality audio (HFP). LE Audio headsets use their own microphone either way. A device connecting or disconnecting, or `bluetooth.setMicrophone`, changes the route live: audio stops for a moment and the session stays.
 - **Other apps' audio.** Starting the engine takes the audio focus, so other apps pause, or with `mixWithOthers` keep playing, lowered by the system. See [Other apps' audio](#other-apps-audio).
 - **iOS only:** `voiceProcessing`, `echoCancelledInput`, `otherAudioDucking`, `duckOtherApps`, and Now Playing for media (`nowPlayingControls`).
 - **Offline notice.** `offlineNotice` speaks with the phone's text-to-speech engine. Most phones have one; on a phone without one the notice is silent, and the rest of it (lowering media, telling the model) still works.

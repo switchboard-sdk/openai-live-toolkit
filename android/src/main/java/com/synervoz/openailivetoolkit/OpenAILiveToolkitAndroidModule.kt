@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
@@ -12,10 +13,13 @@ import android.os.Handler
 import android.os.Looper
 import androidx.annotation.RequiresApi
 import androidx.core.content.FileProvider
+import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
+import com.facebook.react.bridge.WritableMap
+import com.synervoz.switchboard.sdk.Switchboard
 import java.io.File
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
@@ -26,9 +30,10 @@ import java.util.zip.ZipOutputStream
  * Android platform glue for the C++ TurboModule, called from OpenAILiveToolkit.ts.
  *
  * While the engine runs it holds the audio session: a microphone foreground service so
- * the conversation survives the screen locking, audio focus, and MODE_IN_COMMUNICATION (engages the
- * hardware AEC — Samsung keeps it off otherwise) routed to a connected headset, else the
- * built-in loudspeaker (never the earpiece). The route is fixed at start.
+ * the conversation survives the screen locking, audio focus, and one of two routes. The media
+ * route plays on a Bluetooth A2DP device in MODE_NORMAL while the phone's microphone listens.
+ * The communication route uses MODE_IN_COMMUNICATION (engages the hardware AEC — Samsung keeps it
+ * off otherwise) to a connected headset, else the built-in loudspeaker (never the earpiece).
  */
 class OpenAILiveToolkitAndroidModule(private val reactContext: ReactApplicationContext) :
   ReactContextBaseJavaModule(reactContext) {
@@ -67,19 +72,33 @@ class OpenAILiveToolkitAndroidModule(private val reactContext: ReactApplicationC
   }
   private var focusRequest: AudioFocusRequest? = null
 
+  // The route the session holds, null without one.
+  @Volatile private var route: Route? = null
+
+  // Emits BLUETOOTH_CHANGED_EVENT once Bluetooth devices settle, on the main looper.
+  private var bluetoothCallback: AudioDeviceCallback? = null
+  private val emitBluetoothChanged = Runnable {
+    reactContext.emitDeviceEvent(BLUETOOTH_CHANGED_EVENT, null)
+  }
+
   override fun invalidate() {
     network.stop()
     speech.shutdown()
-    mainHandler.post { timers.keys.toList().forEach(::cancelPendingTimer) }
+    mainHandler.post {
+      timers.keys.toList().forEach(::cancelPendingTimer)
+      bluetoothCallback?.let { audioManager.unregisterAudioDeviceCallback(it) }
+      bluetoothCallback = null
+      mainHandler.removeCallbacks(emitBluetoothChanged)
+    }
     super.invalidate()
   }
 
   /**
-   * Start the foreground service, audio focus and the communication route. Call with the mic
-   * granted.
+   * Start the foreground service, audio focus and the route for [microphone] ("phone" or
+   * "bluetooth"). Resolves to the route, as [Route.toMap] has it. Call with the mic granted.
    */
   @ReactMethod
-  fun startAudioSession(mixWithOthers: Boolean, promise: Promise) {
+  fun startAudioSession(mixWithOthers: Boolean, microphone: String, promise: Promise) {
     try {
       val context = reactContext.applicationContext
       val intent = Intent(context, OpenAILiveToolkitService::class.java)
@@ -88,8 +107,37 @@ class OpenAILiveToolkitAndroidModule(private val reactContext: ReactApplicationC
       } else {
         context.startService(intent)
       }
-      requestAudioFocus(mixWithOthers)
-      enableCommunicationRoute(promise)
+      // The SDK, initialized from C++, needs it to find the input device the route asks for.
+      Switchboard.setApplicationContext(context)
+      val next = pickRoute(microphone)
+      // A later re-route keeps this focus: changing its usage means giving it up, which lets
+      // other apps play for a moment.
+      requestAudioFocus(mixWithOthers, next.media)
+      applyRoute(next, promise)
+    } catch (e: Exception) {
+      promise.reject("audio_session_error", e)
+    }
+  }
+
+  /** Whether the session holds the route [startAudioSession] would pick for [microphone] now. */
+  @ReactMethod(isBlockingSynchronousMethod = true)
+  fun isAudioRouteCurrent(microphone: String): Boolean {
+    val current = route ?: return true
+    return pickRoute(microphone) == current
+  }
+
+  /**
+   * Move the session to the route for [microphone]. Resolves to the route, or null without a
+   * session. Suspend the engine's streams first.
+   */
+  @ReactMethod
+  fun setAudioRoute(microphone: String, promise: Promise) {
+    if (route == null) {
+      promise.resolve(null)
+      return
+    }
+    try {
+      applyRoute(pickRoute(microphone), promise)
     } catch (e: Exception) {
       promise.reject("audio_session_error", e)
     }
@@ -99,6 +147,7 @@ class OpenAILiveToolkitAndroidModule(private val reactContext: ReactApplicationC
   @ReactMethod
   fun stopAudioSession(promise: Promise) {
     try {
+      route = null
       disableCommunicationRoute()
       abandonAudioFocus()
       val context = reactContext.applicationContext
@@ -113,7 +162,7 @@ class OpenAILiveToolkitAndroidModule(private val reactContext: ReactApplicationC
    * Other apps' audio pauses while the engine runs, or with [mixWithOthers] keeps playing, lowered
    * by the system.
    */
-  private fun requestAudioFocus(mixWithOthers: Boolean) {
+  private fun requestAudioFocus(mixWithOthers: Boolean, media: Boolean) {
     val gain = if (mixWithOthers) {
       AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
     } else {
@@ -122,12 +171,14 @@ class OpenAILiveToolkitAndroidModule(private val reactContext: ReactApplicationC
     abandonAudioFocus()
     val am = audioManager
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+      val stream = if (media) AudioManager.STREAM_MUSIC else AudioManager.STREAM_VOICE_CALL
       @Suppress("DEPRECATION")
-      am.requestAudioFocus(focusListener, AudioManager.STREAM_VOICE_CALL, gain)
+      am.requestAudioFocus(focusListener, stream, gain)
       return
     }
+    val usage = if (media) AudioAttributes.USAGE_MEDIA else AudioAttributes.USAGE_VOICE_COMMUNICATION
     val attributes = AudioAttributes.Builder()
-      .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+      .setUsage(usage)
       .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
       .build()
     val request = AudioFocusRequest.Builder(gain)
@@ -149,45 +200,72 @@ class OpenAILiveToolkitAndroidModule(private val reactContext: ReactApplicationC
     focusRequest = null
   }
 
-  /** Enter communication mode; route to a connected headset if present, else the loudspeaker. */
-  private fun enableCommunicationRoute(promise: Promise) {
+  /**
+   * The media route when [microphone] is "phone" and an A2DP device is connected, else the
+   * communication route to a connected headset, else the loudspeaker. LE Audio headsets take the
+   * communication route.
+   */
+  private fun pickRoute(microphone: String): Route {
+    val am = audioManager
+    val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+    val a2dp = outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }
+    if (microphone == "phone" && a2dp != null) {
+      return Route(media = true, device = a2dp)
+    }
+    val devices = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      am.availableCommunicationDevices
+    } else {
+      outputs.toList()
+    }
+    val device = (PREFERRED_HEADSET_TYPES + AudioDeviceInfo.TYPE_BUILTIN_SPEAKER)
+      .firstNotNullOfOrNull { type -> devices.firstOrNull { it.type == type } }
+    return Route(media = false, device = device)
+  }
+
+  /** Take [next] and resolve [promise] with it once it's active. */
+  private fun applyRoute(next: Route, promise: Promise) {
+    route = next
+    if (next.media) {
+      disableCommunicationRoute()
+      promise.resolve(next.toMap())
+      return
+    }
+    enableCommunicationRoute(next.device) { promise.resolve(next.toMap()) }
+  }
+
+  /** Enter communication mode, routed to [device], and call [done] once the route is active. */
+  private fun enableCommunicationRoute(device: AudioDeviceInfo?, done: () -> Unit) {
     val am = audioManager
     am.mode = AudioManager.MODE_IN_COMMUNICATION
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-      routeLegacy(am)
-      promise.resolve(null)
+      routeLegacy(am, device)
+      done()
       return
     }
-    val devices = am.availableCommunicationDevices
-    val headset = PREFERRED_HEADSET_TYPES.firstNotNullOfOrNull { type ->
-      devices.firstOrNull { it.type == type }
-    }
-    if (headset != null) {
-      selectDeviceAndWait(am, headset, promise)
+    if (device == null) {
+      done()
       return
     }
-    devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
-      ?.let { am.setCommunicationDevice(it) }
-    promise.resolve(null)
+    selectDeviceAndWait(am, device, done)
   }
 
   /**
-   * Select [device] and resolve only once the route is active (or times out).
+   * Select [device] and call [done] only once the route is active (or times out).
    * Bluetooth SCO connects asynchronously — resolving early would let the engine
    * open its mic stream before capture is ready and silence it.
    */
   @RequiresApi(Build.VERSION_CODES.S)
-  private fun selectDeviceAndWait(am: AudioManager, device: AudioDeviceInfo, promise: Promise) {
+  private fun selectDeviceAndWait(am: AudioManager, device: AudioDeviceInfo, done: () -> Unit) {
     if (am.communicationDevice?.id == device.id) {
-      promise.resolve(null)
+      done()
       return
     }
-    val done = AtomicBoolean(false)
+    val finished = AtomicBoolean(false)
     val holder = arrayOfNulls<AudioManager.OnCommunicationDeviceChangedListener>(1)
     fun finish() {
-      if (done.compareAndSet(false, true)) {
+      if (finished.compareAndSet(false, true)) {
         holder[0]?.let { am.removeOnCommunicationDeviceChangedListener(it) }
-        promise.resolve(null)
+        done()
       }
     }
     val listener = AudioManager.OnCommunicationDeviceChangedListener { active ->
@@ -235,9 +313,12 @@ class OpenAILiveToolkitAndroidModule(private val reactContext: ReactApplicationC
   @ReactMethod(isBlockingSynchronousMethod = true)
   fun isNetworkAvailable(): Boolean = network.isAvailable()
 
-  /** Whether the communication route plays on the loudspeaker. */
+  /** Whether audio plays on the loudspeaker. */
   @ReactMethod(isBlockingSynchronousMethod = true)
   fun isOnSpeaker(): Boolean {
+    if (route?.media == true) {
+      return false
+    }
     val am = audioManager
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
       @Suppress("DEPRECATION")
@@ -250,6 +331,45 @@ class OpenAILiveToolkitAndroidModule(private val reactContext: ReactApplicationC
   @ReactMethod
   fun watchNetwork() {
     network.watch()
+  }
+
+  /**
+   * Whether a Bluetooth device is connected that the route for [microphone] would use: any, or
+   * with "bluetooth" one with a microphone.
+   */
+  @ReactMethod(isBlockingSynchronousMethod = true)
+  fun isBluetoothConnected(microphone: String): Boolean {
+    val types = if (microphone == "bluetooth") BLUETOOTH_MIC_TYPES else BLUETOOTH_TYPES
+    return audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { it.type in types }
+  }
+
+  /** Emit [BLUETOOTH_CHANGED_EVENT] whenever a Bluetooth device connects or disconnects. */
+  @ReactMethod
+  fun watchBluetooth() {
+    mainHandler.post {
+      if (bluetoothCallback != null) {
+        return@post
+      }
+      val callback = object : AudioDeviceCallback() {
+        // A device connects one profile at a time; wait for them to settle. One that's gone
+        // has taken the audio with it, so that can't wait.
+        override fun onAudioDevicesAdded(added: Array<AudioDeviceInfo>) =
+          changed(added, BLUETOOTH_SETTLE_MS)
+
+        override fun onAudioDevicesRemoved(removed: Array<AudioDeviceInfo>) = changed(removed, 0)
+
+        private fun changed(devices: Array<AudioDeviceInfo>, delayMs: Long) {
+          if (devices.none { it.type in BLUETOOTH_TYPES }) {
+            return
+          }
+          mainHandler.removeCallbacks(emitBluetoothChanged)
+          mainHandler.postDelayed(emitBluetoothChanged, delayMs)
+        }
+      }
+      // Also called right away with the devices connected now: one extra event.
+      audioManager.registerAudioDeviceCallback(callback, mainHandler)
+      bluetoothCallback = callback
+    }
   }
 
   /** Resolves to a WAV file of [text] said in [language], such as "en-US", or "". */
@@ -319,27 +439,22 @@ class OpenAILiveToolkitAndroidModule(private val reactContext: ReactApplicationC
     am.mode = AudioManager.MODE_NORMAL
   }
 
-  /** Pre-API-31 routing: Bluetooth SCO > wired/USB headset > loudspeaker. */
+  /** Pre-API-31 routing to [device]: Bluetooth SCO, a wired/USB headset, else the loudspeaker. */
   @Suppress("DEPRECATION")
-  private fun routeLegacy(am: AudioManager) {
-    val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-    val hasBluetooth = outputs.any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
-    val hasWired = outputs.any {
-      it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
-        it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
-        it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+  private fun routeLegacy(am: AudioManager, device: AudioDeviceInfo?) {
+    if (device?.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) {
+      // SCO connects asynchronously; best-effort on legacy devices.
+      am.startBluetoothSco()
+      am.isBluetoothScoOn = true
+      am.isSpeakerphoneOn = false
+      return
     }
-    when {
-      hasBluetooth -> {
-        // SCO connects asynchronously; best-effort on legacy devices.
-        am.startBluetoothSco()
-        am.isBluetoothScoOn = true
-        am.isSpeakerphoneOn = false
-      }
-      // Wired/USB routes automatically in comm mode; just don't force speaker.
-      hasWired -> am.isSpeakerphoneOn = false
-      else -> am.isSpeakerphoneOn = true
+    if (am.isBluetoothScoOn) {
+      am.stopBluetoothSco()
+      am.isBluetoothScoOn = false
     }
+    // Wired/USB routes automatically in comm mode; just don't force speaker.
+    am.isSpeakerphoneOn = device == null || device.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
   }
 
   /** The app, its version and build, the Android version and the device model, as the iOS log has them. */
@@ -368,7 +483,22 @@ class OpenAILiveToolkitAndroidModule(private val reactContext: ReactApplicationC
     /** Device event with how the audio focus [startAudioSession] took changed, such as "lost". */
     const val AUDIO_FOCUS_CHANGED_EVENT = "OpenAILiveToolkitAudioFocusChanged"
 
+    /** Device event once a Bluetooth device connected or disconnected, after [watchBluetooth]. */
+    const val BLUETOOTH_CHANGED_EVENT = "OpenAILiveToolkitBluetoothChanged"
+
     private const val ROUTE_TIMEOUT_MS = 3000L
+    private const val BLUETOOTH_SETTLE_MS = 1000L
+
+    // Bluetooth output types of devices with a microphone, and of any device.
+    private val BLUETOOTH_MIC_TYPES = setOf(
+      AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+      AudioDeviceInfo.TYPE_BLE_HEADSET,
+    )
+    private val BLUETOOTH_TYPES = BLUETOOTH_MIC_TYPES + setOf(
+      AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+      AudioDeviceInfo.TYPE_BLE_SPEAKER,
+      AudioDeviceInfo.TYPE_HEARING_AID,
+    )
 
     // Headset output types, most-preferred first.
     private val PREFERRED_HEADSET_TYPES = listOf(
@@ -377,6 +507,44 @@ class OpenAILiveToolkitAndroidModule(private val reactContext: ReactApplicationC
       AudioDeviceInfo.TYPE_WIRED_HEADSET,
       AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
       AudioDeviceInfo.TYPE_USB_HEADSET,
+    )
+  }
+}
+
+/** A session route: media over Bluetooth A2DP with the phone's mic, or the communication route. */
+private class Route(val media: Boolean, val device: AudioDeviceInfo?) {
+  // The platform hands out new AudioDeviceInfo objects; the id names the device.
+  override fun equals(other: Any?) =
+    other is Route && other.media == media && other.device?.id == device?.id
+
+  override fun hashCode() = 31 * media.hashCode() + (device?.id ?: 0)
+
+  /** For JS: `media`, and the `device` it plays on, for the log. */
+  fun toMap(): WritableMap = Arguments.createMap().apply {
+    putBoolean("media", media)
+    putString("device", describe(device))
+  }
+
+  private fun describe(device: AudioDeviceInfo?): String {
+    if (device == null) {
+      return "the platform's pick"
+    }
+    val type = DEVICE_TYPE_NAMES[device.type] ?: "device type ${device.type}"
+    if (device.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
+      return type
+    }
+    return "$type ${device.productName}"
+  }
+
+  private companion object {
+    val DEVICE_TYPE_NAMES = mapOf(
+      AudioDeviceInfo.TYPE_BLUETOOTH_A2DP to "Bluetooth A2DP",
+      AudioDeviceInfo.TYPE_BLUETOOTH_SCO to "Bluetooth SCO",
+      AudioDeviceInfo.TYPE_BLE_HEADSET to "Bluetooth LE headset",
+      AudioDeviceInfo.TYPE_WIRED_HEADSET to "wired headset",
+      AudioDeviceInfo.TYPE_WIRED_HEADPHONES to "wired headphones",
+      AudioDeviceInfo.TYPE_USB_HEADSET to "USB headset",
+      AudioDeviceInfo.TYPE_BUILTIN_SPEAKER to "loudspeaker",
     )
   }
 }

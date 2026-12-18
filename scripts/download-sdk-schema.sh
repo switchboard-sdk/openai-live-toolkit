@@ -8,7 +8,7 @@
 # A channel such as develop publishes one schema, for its latest build of any version.
 set -euo pipefail
 
-SWITCHBOARD_BUILD="${SWITCHBOARD_BUILD:-release/3.3.0}"
+SWITCHBOARD_BUILD="${SWITCHBOARD_BUILD:-release/3.4.0}"
 PUBLIC_URL="https://switchboard-sdk-public.s3.amazonaws.com/builds"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -17,7 +17,7 @@ OUT_DIR="${SCRIPT_DIR}/../.switchboard"
 case "${SWITCHBOARD_BUILD}" in
   */*) ;;
   *)
-    echo "error: SWITCHBOARD_BUILD is <channel>/<version>, such as develop/3.3.0 or release/3.3.0." >&2
+    echo "error: SWITCHBOARD_BUILD is <channel>/<version>, such as develop/3.4.0 or release/3.4.0." >&2
     exit 1
     ;;
 esac
